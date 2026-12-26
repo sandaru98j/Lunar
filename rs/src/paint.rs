@@ -1028,17 +1028,23 @@ impl Win {
         }
         sep(&mut y);
         if section(&mut y, hits, "pc", "This PC", G_PC, place_col("This PC")) {
+            let dev_glyph = |k: model::DevKind| match k {
+                model::DevKind::Phone => G_PHONE,
+                model::DevKind::Optical => G_DISC,
+                model::DevKind::Usb => G_USB,
+                model::DevKind::Disk => G_DISK,
+            };
             for d in &s.devices {
                 let rh = if d.has_usage { 48.0 } else { 32.0 };
                 let active = is_here(&d.path);
                 let on = matches!(hover, Some(Hit::Device(p)) | Some(Hit::Eject(p)) if *p == d.path);
                 bg(y, rh, active, on);
                 let dx = ind;
-                let glyph = if d.phone { G_PHONE } else if d.removable { G_USB } else { G_DISK };
+                let glyph = dev_glyph(d.kind);
                 let ty = if d.has_usage { y + 5.0 } else { y + 4.0 };
                 pt.glyph(ix + dx, ty, glyph, T2, 16.0).vbox(24.0).go();
                 let mut rw = 0.0;
-                if d.removable {
+                if d.can_eject || d.can_unmount {
                     let eon = *hover == Some(Hit::Eject(d.path.clone()));
                     if eon {
                         cr.arc(w - 28.0, ty + 12.0, 11.0, 0.0, 2.0 * PI);
@@ -1049,8 +1055,14 @@ impl Win {
                     hits.push((Hit::Eject(d.path.clone()), (w - 40.0, ty, 24.0, 24.0)));
                     rw = 28.0;
                 }
-                let free = format!("{} free", hsize(d.free));
-                let fw = if !d.removable && d.has_usage { pt.w(&free, 11.0) } else { 0.0 };
+                let right_lbl = if !d.removable && d.has_usage {
+                    Some(format!("{} free", hsize(d.free)))
+                } else if d.readonly && d.kind == model::DevKind::Optical {
+                    Some("ISO".into())
+                } else {
+                    None
+                };
+                let fw = right_lbl.as_deref().map(|s| pt.w(s, 11.0)).unwrap_or(0.0);
                 pt.text(lx + dx, ty, &d.label)
                     .px(13.0)
                     .wt(if active { 500 } else { 400 })
@@ -1058,8 +1070,8 @@ impl Win {
                     .maxw(w - lx - dx - 26.0 - rw - fw)
                     .a(if active || on { 1.0 } else { 0.86 })
                     .go();
-                if !d.removable && d.has_usage {
-                    pt.text(w - 20.0, ty, &free).col(T3).px(11.0).right().vbox(24.0).go();
+                if let Some(ref rl) = right_lbl {
+                    pt.text(w - 20.0 - rw, ty, rl).col(T3).px(11.0).right().vbox(24.0).go();
                 }
                 if d.has_usage {
                     let col = if d.pct > 0.9 { RED } else if d.pct > 0.75 { AMBER } else { IC_BLUE };
@@ -1069,15 +1081,14 @@ impl Win {
                 y += rh + 2.0;
             }
             for v in &s.volumes {
-                let glyph = if v.phone { G_PHONE } else { G_USB };
                 row(&mut y, hits, Row {
                     hit: Hit::Mount(v.id.clone()),
                     label: &v.name,
-                    glyph,
+                    glyph: dev_glyph(v.kind),
                     col: T2,
                     active: false,
                     depth: 1.0,
-                    right: Some("connect".into()),
+                    right: Some(if v.kind == model::DevKind::Phone { "connect" } else { "mount" }.into()),
                     rcol: T3,
                     pin: false,
                     icon: None,

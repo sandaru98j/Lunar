@@ -567,6 +567,14 @@ pub fn disk_usage(p: &Path) -> Option<Disk> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevKind {
+    Disk,
+    Usb,
+    Phone,
+    Optical,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Device {
     pub label: String,
@@ -574,58 +582,82 @@ pub struct Device {
     pub free: u64,
     pub pct: f64,
     pub removable: bool,
-    pub phone: bool,
+    pub kind: DevKind,
     pub has_usage: bool,
+    pub readonly: bool,
+    pub can_unmount: bool,
+    pub can_eject: bool,
 }
 
 pub fn read_devices() -> Vec<Device> {
-    const FS: &[&str] =
-        &["btrfs", "ext4", "ext3", "ext2", "xfs", "vfat", "exfat", "ntfs", "ntfs3", "fuseblk", "f2fs", "zfs"];
+    const FS: &[&str] = &[
+        "btrfs", "ext4", "ext3", "ext2", "xfs", "vfat", "msdos", "exfat", "ntfs", "ntfs3",
+        "fuseblk", "f2fs", "zfs", "iso9660", "udf", "squashfs", "erofs", "hfsplus", "hfs",
+        "apfs", "jfs", "reiserfs", "bcachefs", "fuse.exfat", "fuse.ntfs",
+    ];
     let Ok(m) = fs::read_to_string("/proc/mounts") else { return vec![] };
-    let mut best: Vec<(String, String)> = Vec::new();
+    let mut best: Vec<(String, String, String, bool)> = Vec::new();
     for line in m.lines() {
         let mut it = line.split_whitespace();
-        let (Some(dev), Some(mnt), Some(fs_)) = (it.next(), it.next(), it.next()) else { continue };
+        let (Some(dev), Some(mnt), Some(fs_), Some(opts)) = (it.next(), it.next(), it.next(), it.next()) else { continue };
         let mnt = mnt.replace("\\040", " ");
         if !FS.contains(&fs_) || ["/var/", "/snap", "/proc", "/sys"].iter().any(|p| mnt.starts_with(p)) {
+            continue;
+        }
+        if matches!(mnt.as_str(), "/boot" | "/boot/efi" | "/efi") {
             continue;
         }
         if mnt.starts_with("/run/") && !mnt.starts_with("/run/media/") {
             continue;
         }
-        match best.iter_mut().find(|(d, _)| d == dev) {
+        let ro = opts.split(',').any(|o| o == "ro") || matches!(fs_, "iso9660" | "udf" | "squashfs" | "erofs");
+        match best.iter_mut().find(|(d, _, _, _)| d == dev) {
             Some(b) => {
                 if mnt.len() < b.1.len() {
                     b.1 = mnt;
+                    b.2 = fs_.to_string();
+                    b.3 = ro;
                 }
             }
-            None => best.push((dev.to_string(), mnt)),
+            None => best.push((dev.to_string(), mnt, fs_.to_string(), ro)),
         }
     }
     let mut out: Vec<Device> = best
         .into_iter()
-        .filter_map(|(_, mnt)| {
+        .map(|(_, mnt, fs_, ro)| {
             let p = PathBuf::from(&mnt);
-            let u = disk_usage(&p)?;
-            let removable = mnt.starts_with("/run/media/");
-            Some(Device {
+            let optical = matches!(fs_.as_str(), "iso9660" | "udf");
+            let removable = mnt.starts_with("/run/media/") || mnt.starts_with("/media/") || optical;
+            let u = disk_usage(&p);
+            let (free, pct, has_usage) = if optical {
+                (0, 0.0, false)
+            } else if let Some(u) = u {
+                (u.free, if u.total > 0 { u.used as f64 / u.total as f64 } else { 0.0 }, u.total > 0)
+            } else {
+                (0, 0.0, false)
+            };
+            Device {
                 label: if mnt == "/" {
                     "System".into()
                 } else if removable {
                     file_name(&p)
                 } else {
-                    mnt.clone()
+                    let n = file_name(&p);
+                    if n.is_empty() { mnt.clone() } else { n }
                 },
-                pct: if u.total > 0 { u.used as f64 / u.total as f64 } else { 0.0 },
-                free: u.free,
+                pct,
+                free,
                 path: p,
                 removable,
-                phone: false,
-                has_usage: u.total > 0,
-            })
+                kind: if optical { DevKind::Optical } else if removable { DevKind::Usb } else { DevKind::Disk },
+                has_usage,
+                readonly: ro,
+                can_unmount: removable,
+                can_eject: removable,
+            }
         })
         .collect();
-    out.sort_by(|a, b| (a.path != Path::new("/"), &a.path).cmp(&(b.path != Path::new("/"), &b.path)));
+    out.sort_by(|a, b| (a.path != Path::new("/"), a.removable, &a.label).cmp(&(b.path != Path::new("/"), b.removable, &b.label)));
     out
 }
 

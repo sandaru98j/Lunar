@@ -22,6 +22,7 @@ pub const G_PC: &str = "\u{F0322}";
 pub const G_DISK: &str = "\u{F02CA}";
 pub const G_USB: &str = "\u{F129F}";
 pub const G_PHONE: &str = "\u{F011C}";
+pub const G_DISC: &str = "\u{F0189}";
 pub const G_NET: &str = "\u{F0317}";
 pub const G_WEB: &str = "\u{F059F}";
 pub const G_CLOUD: &str = "\u{F0163}";

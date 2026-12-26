@@ -477,7 +477,8 @@ pub struct NetMount {
 pub struct UnmountedVol {
     pub id: String,
     pub name: String,
-    pub phone: bool,
+    pub kind: model::DevKind,
+    pub can_eject: bool,
     pub vol: gio::Volume,
 }
 
@@ -485,81 +486,133 @@ fn is_device_scheme(scheme: &str) -> bool {
     matches!(scheme, "mtp" | "gphoto2" | "afc")
 }
 
-fn is_phone_icon(icon: &gio::Icon) -> bool {
-    gio::prelude::IconExt::to_string(icon).map(|s| s.to_lowercase().contains("phone")).unwrap_or(false)
+fn classify_icon(icon: &gio::Icon, scheme: &str, removable: bool) -> model::DevKind {
+    if matches!(scheme, "mtp" | "afc" | "gphoto2") {
+        return model::DevKind::Phone;
+    }
+    let s = gio::prelude::IconExt::to_string(icon).map(|g| g.to_lowercase()).unwrap_or_default();
+    if s.contains("phone") || s.contains("camera") || s.contains("multimedia-player") {
+        model::DevKind::Phone
+    } else if s.contains("optical") || s.contains("cdrom") || s.contains("disc") {
+        model::DevKind::Optical
+    } else if removable || s.contains("usb") || s.contains("removable") || s.contains("flash") || s.contains("card") {
+        model::DevKind::Usb
+    } else {
+        model::DevKind::Disk
+    }
 }
 
-pub fn removable_gvfs(existing: &[PathBuf]) -> (Vec<model::Device>, Vec<UnmountedVol>) {
+fn mount_is_removable(m: &gio::Mount, v: Option<&gio::Volume>, path: &Path, scheme: &str) -> (bool, bool, bool) {
+    let drive = m.drive().or_else(|| v.and_then(|v| v.drive()));
+    let drive_rem = drive.as_ref().map(|d| d.is_removable() || d.is_media_removable()).unwrap_or(false);
+    let drive_eject = drive.as_ref().map(|d| d.can_eject() || d.can_stop()).unwrap_or(false);
+    let vol_eject = v.map(|v| v.can_eject()).unwrap_or(false);
+    let can_eject = m.can_eject() || vol_eject || drive_eject;
+    let removable = is_device_scheme(scheme)
+        || drive_rem
+        || can_eject
+        || path.starts_with("/run/media/")
+        || path.starts_with("/media/");
+    let can_unmount = m.can_unmount() && removable;
+    (removable, can_unmount, can_eject)
+}
+
+pub fn merge_gvfs_devices(devices: &mut Vec<model::Device>) -> Vec<UnmountedVol> {
     let mon = gio::VolumeMonitor::get();
-    let mut seen: HashSet<PathBuf> = existing.iter().cloned().collect();
-    let mut devs = Vec::new();
     let mut vols = Vec::new();
+    let mut seen_vol_ids: HashSet<String> = HashSet::new();
+
+    let mut upsert_mount = |m: &gio::Mount, v: Option<&gio::Volume>| {
+        if m.is_shadowed() {
+            return;
+        }
+        let root = m.root();
+        let scheme = root.uri_scheme().map(|s| s.to_string()).unwrap_or_default();
+        if scheme != "file" && !is_device_scheme(&scheme) {
+            return;
+        }
+        let Some(path) = root.path() else { return };
+        if matches!(path.to_str(), Some("/boot" | "/boot/efi" | "/efi")) {
+            return;
+        }
+        let (removable, can_unmount, can_eject) = mount_is_removable(m, v, &path, &scheme);
+        let icon = v.map(|v| v.icon()).unwrap_or_else(|| m.icon());
+        let gkind = classify_icon(&icon, &scheme, removable);
+        let label = if path == Path::new("/") { "System".into() } else { m.name().to_string() };
+
+        if let Some(existing) = devices.iter_mut().find(|d| d.path == path) {
+            if !label.is_empty() {
+                existing.label = label;
+            }
+            existing.removable = existing.removable || removable;
+            existing.can_unmount = can_unmount;
+            existing.can_eject = can_eject;
+            if existing.kind != model::DevKind::Optical {
+                existing.kind = gkind;
+            }
+            return;
+        }
+
+        let (free, pct, has_usage) = if scheme == "file" && gkind != model::DevKind::Optical {
+            model::disk_usage(&path)
+                .map(|u| (u.free, if u.total > 0 { u.used as f64 / u.total as f64 } else { 0.0 }, u.total > 0))
+                .unwrap_or((0, 0.0, false))
+        } else {
+            (0, 0.0, false)
+        };
+        devices.push(model::Device {
+            label,
+            path,
+            free,
+            pct,
+            removable,
+            kind: gkind,
+            has_usage,
+            readonly: gkind == model::DevKind::Optical,
+            can_unmount,
+            can_eject,
+        });
+    };
 
     for v in mon.volumes() {
         if let Some(m) = v.get_mount() {
-            let root = m.root();
-            let scheme = root.uri_scheme().map(|s| s.to_string()).unwrap_or_default();
-            if let Some(path) = root.path() {
-                if seen.insert(path.clone()) && (scheme == "file" || is_device_scheme(&scheme)) {
-                    let (free, pct, has_usage) = if scheme == "file" {
-                        model::disk_usage(&path)
-                            .map(|u| (u.free, if u.total > 0 { u.used as f64 / u.total as f64 } else { 0.0 }, u.total > 0))
-                            .unwrap_or((0, 0.0, false))
-                    } else {
-                        (0, 0.0, false)
-                    };
-                    devs.push(model::Device {
-                        label: m.name().to_string(),
-                        path,
-                        free,
-                        pct,
-                        removable: true,
-                        phone: matches!(scheme.as_str(), "mtp" | "afc") || is_phone_icon(&v.icon()),
-                        has_usage,
-                    });
-                }
-            }
+            upsert_mount(&m, Some(&v));
         } else if v.can_mount() {
             let act = v.activation_root();
             let scheme = act.as_ref().and_then(|f| f.uri_scheme()).map(|s| s.to_string()).unwrap_or_default();
             let id = act
                 .map(|f| f.uri().to_string())
                 .or_else(|| v.identifier("unix-device").map(|s| s.to_string()))
+                .or_else(|| v.uuid().map(|s| s.to_string()))
                 .unwrap_or_else(|| v.name().to_string());
+            if !seen_vol_ids.insert(id.clone()) {
+                continue;
+            }
+            let drive = v.drive();
+            let removable = is_device_scheme(&scheme)
+                || drive.as_ref().map(|d| d.is_removable() || d.is_media_removable()).unwrap_or(false)
+                || v.can_eject();
+            let can_eject = v.can_eject() || drive.as_ref().map(|d| d.can_eject() || d.can_stop()).unwrap_or(false);
             vols.push(UnmountedVol {
                 id,
                 name: v.name().to_string(),
-                phone: matches!(scheme.as_str(), "mtp" | "afc") || is_phone_icon(&v.icon()),
+                kind: classify_icon(&v.icon(), &scheme, removable),
+                can_eject,
                 vol: v,
             });
         }
     }
 
     for m in mon.mounts() {
-        if m.is_shadowed() {
-            continue;
-        }
-        let root = m.root();
-        let scheme = root.uri_scheme().map(|s| s.to_string()).unwrap_or_default();
-        if !is_device_scheme(&scheme) {
-            continue;
-        }
-        if let Some(path) = root.path() {
-            if seen.insert(path.clone()) {
-                devs.push(model::Device {
-                    label: m.name().to_string(),
-                    path,
-                    free: 0,
-                    pct: 0.0,
-                    removable: true,
-                    phone: matches!(scheme.as_str(), "mtp" | "afc") || is_phone_icon(&m.icon()),
-                    has_usage: false,
-                });
-            }
-        }
+        upsert_mount(&m, None);
     }
 
-    (devs, vols)
+    devices.sort_by(|a, b| {
+        (a.path != Path::new("/"), a.removable, a.label.to_lowercase())
+            .cmp(&(b.path != Path::new("/"), b.removable, b.label.to_lowercase()))
+    });
+    vols.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    vols
 }
 
 pub fn network_mounts() -> Vec<NetMount> {

@@ -555,16 +555,35 @@ fn place_leaf(job: &Arc<Job>, src: &Path, dst: &Path, st: &fs::Metadata, mv: boo
     }
     let (gs, gd) = (gio::File::for_path(src), gio::File::for_path(dst));
     let mut seen = 0i64;
-    let mut progress = |cur: i64, _total: i64| {
-        job.p.lock().unwrap().done += (cur - seen).max(0) as u64;
-        seen = cur;
-        tick(job);
+    let mut run_xfer = |f: gio::FileCopyFlags| {
+        seen = 0;
+        let mut progress = |cur: i64, _total: i64| {
+            job.p.lock().unwrap().done += (cur - seen).max(0) as u64;
+            seen = cur;
+            tick(job);
+        };
+        if mv {
+            gs.move_(&gd, f, Some(&job.cancel), Some(&mut progress))
+        } else {
+            gs.copy(&gd, f, Some(&job.cancel), Some(&mut progress))
+        }
     };
-    let r = if mv {
-        gs.move_(&gd, flags, Some(&job.cancel), Some(&mut progress))
-    } else {
-        gs.copy(&gd, flags, Some(&job.cancel), Some(&mut progress))
-    };
+    let mut r = run_xfer(flags);
+    if let Err(ref e) = r {
+        if !job.cancel.is_cancelled()
+            && matches!(
+                e.kind::<gio::IOErrorEnum>(),
+                Some(gio::IOErrorEnum::NotSupported | gio::IOErrorEnum::PermissionDenied | gio::IOErrorEnum::InvalidArgument)
+            )
+        {
+            // Fallback for FAT32/exFAT/MTP/GVFS destinations that don't support POSIX metadata preservation
+            let mut fb = gio::FileCopyFlags::NOFOLLOW_SYMLINKS | gio::FileCopyFlags::TARGET_DEFAULT_PERMS;
+            if overwrite || exists(dst) {
+                fb |= gio::FileCopyFlags::OVERWRITE;
+            }
+            r = run_xfer(fb);
+        }
+    }
     if let Err(e) = r {
         if job.cancel.is_cancelled() {
             if !mv && exists(dst) {

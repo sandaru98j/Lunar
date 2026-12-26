@@ -435,19 +435,9 @@ pub fn connect(w: &Rc<Win>) {
         w.loc.connect_activate(move |e| {
             let Some(w) = weak.upgrade() else { return };
             let raw = e.text().trim().to_string();
-            let p = match raw.strip_prefix('~') {
-                Some(rest) => PathBuf::from(format!("{}{rest}", model::home().display())),
-                None => PathBuf::from(&raw),
-            };
             e.hide();
             w.cv().grab_focus();
-            if p.is_dir() {
-                w.navigate(&p, true, None);
-            } else if p.exists() {
-                w.navigate(&parent(&p), true, Some(&file_name(&p)));
-            } else {
-                w.say(&format!("no such place: {}", p.display()), RED);
-            }
+            w.open_uri_or_path(&raw);
         });
     }
     {

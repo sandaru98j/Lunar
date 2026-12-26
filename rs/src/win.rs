@@ -409,7 +409,13 @@ impl S {
             return (lab.clone(), draw::G_FOLDER, FOLDER_BOT);
         }
         if let Some(d) = self.devices.iter().find(|d| d.path == path) {
-            return (d.label.clone(), if d.phone { draw::G_PHONE } else if d.removable { draw::G_USB } else { draw::G_DISK }, T2);
+            let g = match d.kind {
+                model::DevKind::Phone => draw::G_PHONE,
+                model::DevKind::Optical => draw::G_DISC,
+                model::DevKind::Usb => draw::G_USB,
+                model::DevKind::Disk => draw::G_DISK,
+            };
+            return (d.label.clone(), g, T2);
         }
         if path == Path::new("/") {
             return ("System".into(), draw::G_DISK, T2);
@@ -502,6 +508,7 @@ pub struct Win {
     clip_sig: RefCell<Option<glib::SignalHandlerId>>,
     vol_mon: gio::VolumeMonitor,
     vol_sigs: RefCell<Vec<glib::SignalHandlerId>>,
+    places_queued: Cell<bool>,
 }
 
 thread_local! {
@@ -980,6 +987,7 @@ impl Win {
             clip_sig: RefCell::new(None),
             vol_mon: gio::VolumeMonitor::get(),
             vol_sigs: RefCell::new(vec![]),
+            places_queued: Cell::new(false),
         });
         *w.me.borrow_mut() = Rc::downgrade(&w);
         *cell.borrow_mut() = Rc::downgrade(&w);
@@ -1039,14 +1047,20 @@ impl Win {
             let refresh = || {
                 let ww = w.weak();
                 move || {
-                    let ww = ww.clone();
-                    glib::idle_add_local_once(move || {
-                        if let Some(w) = ww.upgrade() {
-                            if w.alive.get() {
-                                w.load_places();
-                            }
+                    if let Some(w) = ww.upgrade() {
+                        w.schedule_places();
+                    }
+                }
+            };
+            let leave = || {
+                let ww = w.weak();
+                move |m: &gio::Mount| {
+                    if let Some(w) = ww.upgrade() {
+                        if let Some(p) = m.root().path() {
+                            w.leave_mount(&p);
                         }
-                    });
+                        w.schedule_places();
+                    }
                 }
             };
             let r1 = refresh();
@@ -1055,13 +1069,21 @@ impl Win {
             let r4 = refresh();
             let r5 = refresh();
             let r6 = refresh();
+            let r7 = refresh();
+            let r8 = refresh();
+            let l1 = leave();
+            let l2 = leave();
             *w.vol_sigs.borrow_mut() = vec![
                 w.vol_mon.connect_volume_added(move |_, _| r1()),
                 w.vol_mon.connect_volume_removed(move |_, _| r2()),
                 w.vol_mon.connect_volume_changed(move |_, _| r3()),
                 w.vol_mon.connect_mount_added(move |_, _| r4()),
-                w.vol_mon.connect_mount_removed(move |_, _| r5()),
-                w.vol_mon.connect_mount_changed(move |_, _| r6()),
+                w.vol_mon.connect_mount_pre_unmount(move |_, m| l1(m)),
+                w.vol_mon.connect_mount_removed(move |_, m| l2(m)),
+                w.vol_mon.connect_mount_changed(move |_, _| r5()),
+                w.vol_mon.connect_drive_connected(move |_, _| r6()),
+                w.vol_mon.connect_drive_disconnected(move |_, _| r7()),
+                w.vol_mon.connect_drive_changed(move |_, _| r8()),
             ];
         }
         let ww = w.weak();
@@ -1573,9 +1595,7 @@ impl Win {
         let mut seen = known.clone();
         let bookmarks: Vec<(String, PathBuf)> = sys::read_bookmarks().into_iter().filter(|(_, x)| seen.insert(x.clone())).collect();
         let mut devices = model::read_devices();
-        let existing: Vec<PathBuf> = devices.iter().map(|d| d.path.clone()).collect();
-        let (extra_devs, volumes) = sys::removable_gvfs(&existing);
-        devices.extend(extra_devs);
+        let volumes = sys::merge_gvfs_devices(&mut devices);
         let network = sys::network_mounts();
         let cloud = sys::cloud_apps();
         let theme = gtk::IconTheme::default();
@@ -2288,10 +2308,113 @@ impl Win {
         });
     }
 
+    pub fn schedule_places(self: &Rc<Self>) {
+        if !self.alive.get() || self.places_queued.replace(true) {
+            return;
+        }
+        let ww = self.weak();
+        glib::timeout_add_local_once(Duration::from_millis(120), move || {
+            if let Some(w) = ww.upgrade() {
+                w.places_queued.set(false);
+                if w.alive.get() {
+                    w.load_places();
+                }
+            }
+        });
+    }
+
+    pub fn leave_mount(self: &Rc<Self>, root: &Path) {
+        if !self.alive.get() {
+            return;
+        }
+        let home = model::home();
+        let active_hit = {
+            let mut s = self.st();
+            let active = s.tab;
+            let mut hit = false;
+            for (i, t) in s.tabs.iter_mut().enumerate() {
+                if t.cwd.starts_with(root) {
+                    if i == active {
+                        hit = true;
+                    } else {
+                        t.cwd = home.clone();
+                        t.all.clear();
+                        t.view.clear();
+                    }
+                }
+            }
+            hit
+        };
+        if active_hit {
+            self.navigate(&home, true, None);
+        }
+    }
+
+    pub fn open_uri_or_path(self: &Rc<Self>, raw: &str) {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return;
+        }
+        if raw.eq_ignore_ascii_case("trash://") || raw.eq_ignore_ascii_case("trash:///") {
+            let trash = glib::user_data_dir().join("Trash").join("files");
+            if trash.is_dir() {
+                self.navigate(&trash, true, None);
+            } else {
+                self.say("Trash is empty", ACC);
+            }
+            return;
+        }
+        if raw.contains("://") {
+            let f = gio::File::for_uri(raw);
+            if let Some(p) = f.path() {
+                if p.is_dir() {
+                    self.navigate(&p, true, None);
+                    return;
+                } else if p.exists() {
+                    self.navigate(&parent(&p), true, Some(&file_name(&p)));
+                    return;
+                }
+            }
+            let uri = raw.to_string();
+            self.say(&format!("Connecting to {uri}…"), ACC);
+            let op = gtk::MountOperation::new(Some(&self.window));
+            let w = self.weak();
+            f.mount_enclosing_volume(gio::MountMountFlags::NONE, Some(&op), None::<&gio::Cancellable>, move |r| {
+                let Some(w) = w.upgrade() else { return };
+                if !w.alive.get() {
+                    return;
+                }
+                match r {
+                    Ok(()) => {
+                        w.load_places();
+                        if let Some(p) = gio::File::for_uri(&uri).path().filter(|p| p.is_dir()) {
+                            w.navigate(&p, true, None);
+                        } else {
+                            w.say(&format!("Mounted {uri}"), ACC);
+                        }
+                    }
+                    Err(e) => w.say(e.message(), RED),
+                }
+            });
+            return;
+        }
+        let p = match raw.strip_prefix('~') {
+            Some(rest) => PathBuf::from(format!("{}{rest}", model::home().display())),
+            None => PathBuf::from(raw),
+        };
+        if p.is_dir() {
+            self.navigate(&p, true, None);
+        } else if p.exists() {
+            self.navigate(&parent(&p), true, Some(&file_name(&p)));
+        } else {
+            self.say(&format!("no such place: {}", p.display()), RED);
+        }
+    }
+
     pub fn mount_vol(self: &Rc<Self>, id: &str) {
         let Some(v) = self.st().volumes.iter().find(|v| v.id == id).cloned() else { return };
         let name = v.name.clone();
-        self.say(&format!("Connecting to {name}…"), ACC);
+        self.say(&format!("Mounting {name}…"), ACC);
         let op = gtk::MountOperation::new(Some(&self.window));
         let vol = v.vol.clone();
         let w = self.weak();
@@ -2314,12 +2437,74 @@ impl Win {
                     if let Some(p) = target.filter(|p| p.is_dir()) {
                         w.navigate(&p, true, None);
                     } else {
-                        w.say(&format!("{name} connected"), ACC);
+                        w.say(&format!("{name} mounted"), ACC);
                     }
                 }
-                Err(e) => w.say(e.message(), RED),
+                Err(e) => {
+                    let msg = e.message();
+                    if msg.to_lowercase().contains("not authorized") {
+                        w.say("Not authorized — start a polkit agent (e.g. hyprpolkitagent)", RED);
+                    } else {
+                        w.say(msg, RED);
+                    }
+                }
             }
         });
+    }
+
+    pub fn unmount(self: &Rc<Self>, path: &Path) {
+        let mount = match gio::File::for_path(path).find_enclosing_mount(None::<&gio::Cancellable>) {
+            Ok(m) => m,
+            Err(e) => {
+                self.say(e.message(), RED);
+                return;
+            }
+        };
+        self.leave_mount(path);
+        let name = mount.name().to_string();
+        let op = gtk::MountOperation::new(Some(&self.window));
+        let w = self.weak();
+        mount.unmount_with_operation(gio::MountUnmountFlags::NONE, Some(&op), None::<&gio::Cancellable>, move |r| {
+            if let Some(w) = w.upgrade() {
+                match r {
+                    Ok(()) => w.say(&format!("{name} unmounted"), ACC),
+                    Err(e) => w.say(e.message(), RED),
+                }
+                w.schedule_places();
+            }
+        });
+    }
+
+    pub fn eject_vol(self: &Rc<Self>, id: &str) {
+        let Some(v) = self.st().volumes.iter().find(|v| v.id == id).cloned() else { return };
+        let name = v.name.clone();
+        let done_name = name.clone();
+        let op = gtk::MountOperation::new(Some(&self.window));
+        let w = self.weak();
+        let done = move |r: Result<(), glib::Error>| {
+            if let Some(w) = w.upgrade() {
+                match r {
+                    Ok(()) => w.say(&format!("{done_name} safely removed"), ACC),
+                    Err(e) => w.say(e.message(), RED),
+                }
+                w.schedule_places();
+            }
+        };
+        if let Some(d) = v.vol.drive() {
+            if d.can_stop() {
+                d.stop(gio::MountUnmountFlags::NONE, Some(&op), None::<&gio::Cancellable>, done);
+                return;
+            }
+            if d.can_eject() {
+                d.eject_with_operation(gio::MountUnmountFlags::NONE, Some(&op), None::<&gio::Cancellable>, done);
+                return;
+            }
+        }
+        if v.vol.can_eject() {
+            v.vol.eject_with_operation(gio::MountUnmountFlags::NONE, Some(&op), None::<&gio::Cancellable>, done);
+        } else {
+            self.say(&format!("{name} cannot be ejected"), AMBER);
+        }
     }
 
     pub fn eject(self: &Rc<Self>, path: &Path) {
@@ -2330,13 +2515,10 @@ impl Win {
                 return;
             }
         };
-        let cwd = self.st().t().cwd.clone();
-        if cwd.starts_with(path) {
-            self.navigate(&model::home(), true, None);
-        }
+        self.leave_mount(path);
         let name = mount.name().to_string();
         let op = gtk::MountOperation::new(Some(&self.window));
-        let can_eject = mount.can_eject();
+        let drive = mount.drive().or_else(|| mount.volume().and_then(|v| v.drive()));
         let w = self.weak();
         let done = move |r: Result<(), glib::Error>| {
             if let Some(w) = w.upgrade() {
@@ -2352,7 +2534,17 @@ impl Win {
                 });
             }
         };
-        if can_eject {
+        if let Some(d) = drive {
+            if d.can_stop() {
+                d.stop(gio::MountUnmountFlags::NONE, Some(&op), None::<&gio::Cancellable>, done);
+                return;
+            }
+            if d.can_eject() {
+                d.eject_with_operation(gio::MountUnmountFlags::NONE, Some(&op), None::<&gio::Cancellable>, done);
+                return;
+            }
+        }
+        if mount.can_eject() {
             mount.eject_with_operation(gio::MountUnmountFlags::NONE, Some(&op), None::<&gio::Cancellable>, done);
         } else {
             mount.unmount_with_operation(gio::MountUnmountFlags::NONE, Some(&op), None::<&gio::Cancellable>, done);
@@ -3136,17 +3328,31 @@ impl Win {
                     let v = p.clone();
                     m.append(&menu_item("Unpin from Sidebar", Some("list-remove"), None, true, self.cb(move |w| w.remove_bookmark(&v))));
                 }
-                if matches!(hit, Hit::Device(_)) && self.st().devices.iter().any(|d| d.path == *p && d.removable) {
-                    let v = p.clone();
-                    m.append(&menu_item("Eject", Some("media-eject"), None, true, self.cb(move |w| w.eject(&v))));
+                if matches!(hit, Hit::Device(_)) {
+                    let dev = self.st().devices.iter().find(|d| d.path == *p).cloned();
+                    if let Some(d) = dev {
+                        if d.can_unmount {
+                            let v = p.clone();
+                            m.append(&menu_item("Unmount", Some("media-eject"), None, true, self.cb(move |w| w.unmount(&v))));
+                        }
+                        if d.can_eject {
+                            let v = p.clone();
+                            m.append(&menu_item("Safely Remove", Some("media-eject"), None, true, self.cb(move |w| w.eject(&v))));
+                        }
+                    }
                 }
                 m.append(&gtk::SeparatorMenuItem::new());
                 let v = p.clone();
                 m.append(&menu_item("Properties…", Some("document-properties"), None, true, self.cb(move |w| w.props(vec![v.clone()]))));
             }
             Hit::Mount(id) => {
-                let id = id.clone();
-                m.append(&menu_item("Mount & Open", Some("drive-removable-media"), None, true, self.cb(move |w| w.mount_vol(&id))));
+                let can_eject = self.st().volumes.iter().find(|v| v.id == *id).map(|v| v.can_eject).unwrap_or(false);
+                let id1 = id.clone();
+                m.append(&menu_item("Mount & Open", Some("drive-removable-media"), None, true, self.cb(move |w| w.mount_vol(&id1))));
+                if can_eject {
+                    let id2 = id.clone();
+                    m.append(&menu_item("Safely Remove", Some("media-eject"), None, true, self.cb(move |w| w.eject_vol(&id2))));
+                }
             }
             Hit::Cloud(name) => {
                 let c = self.st().cloud.iter().find(|c| c.name == *name).cloned();
