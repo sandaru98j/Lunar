@@ -755,6 +755,7 @@ impl Win {
                 self.side.queue_draw();
             }
             Hit::Eject(p) => self.eject(&p),
+            Hit::Mount(id) => self.mount_vol(&id),
             Hit::Recent => self.open_recent(),
             Hit::Cloud(name) => {
                 let c = self.st().cloud.iter().find(|c| c.name == name).cloned();

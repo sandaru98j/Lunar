@@ -574,6 +574,8 @@ pub struct Device {
     pub free: u64,
     pub pct: f64,
     pub removable: bool,
+    pub phone: bool,
+    pub has_usage: bool,
 }
 
 pub fn read_devices() -> Vec<Device> {
@@ -618,6 +620,8 @@ pub fn read_devices() -> Vec<Device> {
                 free: u.free,
                 path: p,
                 removable,
+                phone: false,
+                has_usage: u.total > 0,
             })
         })
         .collect();

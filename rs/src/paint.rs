@@ -25,13 +25,8 @@ fn git_col(c: char) -> Col {
     }
 }
 
-fn round_seg(cr: &Context, x: f64, y0: f64, w: f64, y1: f64, ru: f64, rd: f64) {
-    cr.new_sub_path();
-    cr.arc(x + w - ru, y0 + ru, ru, -PI / 2.0, 0.0);
-    cr.arc(x + w - rd, y1 - rd, rd, 0.0, PI / 2.0);
-    cr.arc(x + rd, y1 - rd, rd, PI / 2.0, PI);
-    cr.arc(x + ru, y0 + ru, ru, PI, 3.0 * PI / 2.0);
-    cr.close_path();
+fn round_seg(cr: &Context, x: f64, y0: f64, w: f64, y1: f64, _ru: f64, _rd: f64) {
+    cr.rectangle(x, y0, w, y1 - y0);
 }
 
 impl Win {
@@ -40,7 +35,7 @@ impl Win {
         setc(cr, GLASS, cfg_get(|c| c.glass));
         let _ = cr.paint();
         cr.set_operator(gtk::cairo::Operator::Over);
-        setc(cr, WASH, 0.035);
+        setc(cr, WASH, 0.015);
         let _ = cr.paint();
     }
 
@@ -98,8 +93,11 @@ impl Win {
             let shown = s.other_tab() == Some(i);
             let on = matches!(hover, Some(Hit::Tab(j)) | Some(Hit::TabX(j)) if *j == i);
             if act {
-                tab_shape(cr, x + 1.0, ty, tw - 2.0, th, 9.0, 8.0);
+                tab_shape(cr, x + 1.0, ty, tw - 2.0, th, 0.0, 0.0);
                 setc(cr, BAND, BAND_A);
+                fill(cr);
+                cr.rectangle(x + 1.0, ty + th - 2.0, tw - 2.0, 2.0);
+                setc(cr, ACC, 0.95);
                 fill(cr);
             } else if shown {
                 rrect(cr, x + 4.0, ty + 2.0, tw - 8.0, th - 8.0, 7.0);
@@ -925,7 +923,10 @@ impl Win {
     #[allow(clippy::too_many_arguments)]
     fn render_side(&self, s: &S, pt: &Pt, w: f64, h: f64, hits: &mut Vec<(Hit, Rect)>, hover: &Option<Hit>, scroll: f64) -> f64 {
         let cr = pt.cr;
-        setc(cr, T1, 0.07);
+        setc(cr, MANTLE, 0.32);
+        cr.rectangle(0.0, 0.0, w - 1.0, h);
+        fill(cr);
+        setc(cr, SURFACE0, 0.70);
         cr.rectangle(w - 1.0, 0.0, 1.0, h);
         fill(cr);
         let mut y = 10.0 - scroll;
@@ -978,11 +979,12 @@ impl Win {
                 rw = 20.0;
             }
             pt.text(lx + dx, *y, r.label)
-                .px(13.0)
-                .wt(if r.active { 500 } else { 400 })
+                .col(if r.active { ACC } else { T2 })
+                .px(12.5)
+                .wt(if r.active { 600 } else { 400 })
                 .vbox(rh)
                 .maxw(w - lx - dx - 18.0 - rw)
-                .a(if r.active || on { 1.0 } else { 0.86 })
+                .a(if r.active || on { 1.0 } else { 0.90 })
                 .go();
             hits.push((r.hit, (8.0, *y, w - 17.0, rh)));
             *y += rh + 2.0;
@@ -1027,40 +1029,59 @@ impl Win {
         sep(&mut y);
         if section(&mut y, hits, "pc", "This PC", G_PC, place_col("This PC")) {
             for d in &s.devices {
-                let rh = 48.0;
+                let rh = if d.has_usage { 48.0 } else { 32.0 };
                 let active = is_here(&d.path);
                 let on = matches!(hover, Some(Hit::Device(p)) | Some(Hit::Eject(p)) if *p == d.path);
                 bg(y, rh, active, on);
                 let dx = ind;
-                pt.glyph(ix + dx, y + 5.0, if d.removable { G_USB } else { G_DISK }, T2, 16.0).vbox(24.0).go();
+                let glyph = if d.phone { G_PHONE } else if d.removable { G_USB } else { G_DISK };
+                let ty = if d.has_usage { y + 5.0 } else { y + 4.0 };
+                pt.glyph(ix + dx, ty, glyph, T2, 16.0).vbox(24.0).go();
                 let mut rw = 0.0;
                 if d.removable {
                     let eon = *hover == Some(Hit::Eject(d.path.clone()));
                     if eon {
-                        cr.arc(w - 28.0, y + 17.0, 11.0, 0.0, 2.0 * PI);
+                        cr.arc(w - 28.0, ty + 12.0, 11.0, 0.0, 2.0 * PI);
                         setc(cr, T1, 0.10);
                         fill(cr);
                     }
-                    pt.glyph(w - 28.0, y + 5.0, G_EJECT, T1, 14.0).vbox(24.0).a(if eon { 0.9 } else { 0.5 }).go();
-                    hits.push((Hit::Eject(d.path.clone()), (w - 40.0, y + 5.0, 24.0, 24.0)));
+                    pt.glyph(w - 28.0, ty, G_EJECT, T1, 14.0).vbox(24.0).a(if eon { 0.9 } else { 0.5 }).go();
+                    hits.push((Hit::Eject(d.path.clone()), (w - 40.0, ty, 24.0, 24.0)));
                     rw = 28.0;
                 }
                 let free = format!("{} free", hsize(d.free));
-                let fw = pt.w(&free, 11.0);
-                pt.text(lx + dx, y + 5.0, &d.label)
+                let fw = if !d.removable && d.has_usage { pt.w(&free, 11.0) } else { 0.0 };
+                pt.text(lx + dx, ty, &d.label)
                     .px(13.0)
                     .wt(if active { 500 } else { 400 })
                     .vbox(24.0)
                     .maxw(w - lx - dx - 26.0 - rw - fw)
                     .a(if active || on { 1.0 } else { 0.86 })
                     .go();
-                if !d.removable {
-                    pt.text(w - 20.0, y + 5.0, &free).col(T3).px(11.0).right().vbox(24.0).go();
+                if !d.removable && d.has_usage {
+                    pt.text(w - 20.0, ty, &free).col(T3).px(11.0).right().vbox(24.0).go();
                 }
-                let col = if d.pct > 0.9 { RED } else if d.pct > 0.75 { AMBER } else { IC_BLUE };
-                bar(cr, lx + dx, y + 33.0, w - lx - dx - 20.0, d.pct, col, 4.0);
+                if d.has_usage {
+                    let col = if d.pct > 0.9 { RED } else if d.pct > 0.75 { AMBER } else { IC_BLUE };
+                    bar(cr, lx + dx, y + 33.0, w - lx - dx - 20.0, d.pct, col, 4.0);
+                }
                 hits.push((Hit::Device(d.path.clone()), (8.0, y, w - 17.0, rh)));
                 y += rh + 2.0;
+            }
+            for v in &s.volumes {
+                let glyph = if v.phone { G_PHONE } else { G_USB };
+                row(&mut y, hits, Row {
+                    hit: Hit::Mount(v.id.clone()),
+                    label: &v.name,
+                    glyph,
+                    col: T2,
+                    active: false,
+                    depth: 1.0,
+                    right: Some("connect".into()),
+                    rcol: T3,
+                    pin: false,
+                    icon: None,
+                });
             }
         }
         if (!s.network.is_empty() || !s.cloud.is_empty()) && section(&mut y, hits, "net", "Network", G_NET, place_col("Network")) {

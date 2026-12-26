@@ -1,6 +1,6 @@
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -473,14 +473,106 @@ pub struct NetMount {
     pub path: PathBuf,
 }
 
+#[derive(Clone)]
+pub struct UnmountedVol {
+    pub id: String,
+    pub name: String,
+    pub phone: bool,
+    pub vol: gio::Volume,
+}
+
+fn is_device_scheme(scheme: &str) -> bool {
+    matches!(scheme, "mtp" | "gphoto2" | "afc")
+}
+
+fn is_phone_icon(icon: &gio::Icon) -> bool {
+    gio::prelude::IconExt::to_string(icon).map(|s| s.to_lowercase().contains("phone")).unwrap_or(false)
+}
+
+pub fn removable_gvfs(existing: &[PathBuf]) -> (Vec<model::Device>, Vec<UnmountedVol>) {
+    let mon = gio::VolumeMonitor::get();
+    let mut seen: HashSet<PathBuf> = existing.iter().cloned().collect();
+    let mut devs = Vec::new();
+    let mut vols = Vec::new();
+
+    for v in mon.volumes() {
+        if let Some(m) = v.get_mount() {
+            let root = m.root();
+            let scheme = root.uri_scheme().map(|s| s.to_string()).unwrap_or_default();
+            if let Some(path) = root.path() {
+                if seen.insert(path.clone()) && (scheme == "file" || is_device_scheme(&scheme)) {
+                    let (free, pct, has_usage) = if scheme == "file" {
+                        model::disk_usage(&path)
+                            .map(|u| (u.free, if u.total > 0 { u.used as f64 / u.total as f64 } else { 0.0 }, u.total > 0))
+                            .unwrap_or((0, 0.0, false))
+                    } else {
+                        (0, 0.0, false)
+                    };
+                    devs.push(model::Device {
+                        label: m.name().to_string(),
+                        path,
+                        free,
+                        pct,
+                        removable: true,
+                        phone: matches!(scheme.as_str(), "mtp" | "afc") || is_phone_icon(&v.icon()),
+                        has_usage,
+                    });
+                }
+            }
+        } else if v.can_mount() {
+            let act = v.activation_root();
+            let scheme = act.as_ref().and_then(|f| f.uri_scheme()).map(|s| s.to_string()).unwrap_or_default();
+            let id = act
+                .map(|f| f.uri().to_string())
+                .or_else(|| v.identifier("unix-device").map(|s| s.to_string()))
+                .unwrap_or_else(|| v.name().to_string());
+            vols.push(UnmountedVol {
+                id,
+                name: v.name().to_string(),
+                phone: matches!(scheme.as_str(), "mtp" | "afc") || is_phone_icon(&v.icon()),
+                vol: v,
+            });
+        }
+    }
+
+    for m in mon.mounts() {
+        if m.is_shadowed() {
+            continue;
+        }
+        let root = m.root();
+        let scheme = root.uri_scheme().map(|s| s.to_string()).unwrap_or_default();
+        if !is_device_scheme(&scheme) {
+            continue;
+        }
+        if let Some(path) = root.path() {
+            if seen.insert(path.clone()) {
+                devs.push(model::Device {
+                    label: m.name().to_string(),
+                    path,
+                    free: 0,
+                    pct: 0.0,
+                    removable: true,
+                    phone: matches!(scheme.as_str(), "mtp" | "afc") || is_phone_icon(&m.icon()),
+                    has_usage: false,
+                });
+            }
+        }
+    }
+
+    (devs, vols)
+}
+
 pub fn network_mounts() -> Vec<NetMount> {
     gio::VolumeMonitor::get()
         .mounts()
         .into_iter()
         .filter_map(|m| {
+            if m.is_shadowed() {
+                return None;
+            }
             let root = m.root();
             let scheme = root.uri_scheme().map(|s| s.to_string()).unwrap_or_default();
-            if scheme.is_empty() || scheme == "file" {
+            if scheme.is_empty() || scheme == "file" || is_device_scheme(&scheme) {
                 return None;
             }
             Some(NetMount { name: m.name().to_string(), path: root.path()? })

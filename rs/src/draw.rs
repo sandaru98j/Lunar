@@ -21,6 +21,7 @@ pub const G_TRASH: &str = "\u{F0A7A}";
 pub const G_PC: &str = "\u{F0322}";
 pub const G_DISK: &str = "\u{F02CA}";
 pub const G_USB: &str = "\u{F129F}";
+pub const G_PHONE: &str = "\u{F011C}";
 pub const G_NET: &str = "\u{F0317}";
 pub const G_WEB: &str = "\u{F059F}";
 pub const G_CLOUD: &str = "\u{F0163}";
@@ -138,14 +139,8 @@ pub fn paint_a(cr: &Context, a: f64) {
     let _ = cr.paint_with_alpha(a);
 }
 
-pub fn rrect(cr: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
-    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
-    cr.new_sub_path();
-    cr.arc(x + w - r, y + r, r, -PI / 2.0, 0.0);
-    cr.arc(x + w - r, y + h - r, r, 0.0, PI / 2.0);
-    cr.arc(x + r, y + h - r, r, PI / 2.0, PI);
-    cr.arc(x + r, y + r, r, PI, 1.5 * PI);
-    cr.close_path();
+pub fn rrect(cr: &Context, x: f64, y: f64, w: f64, h: f64, _r: f64) {
+    cr.rectangle(x, y, w, h);
 }
 
 pub fn hline(cr: &Context, x1: f64, x2: f64, y: f64, a: f64, col: Col) {
@@ -163,18 +158,8 @@ pub fn bar(cr: &Context, x: f64, y: f64, w: f64, ratio: f64, col: Col, h: f64) {
     fill(cr);
 }
 
-pub fn tab_shape(cr: &Context, x: f64, y: f64, w: f64, h: f64, r: f64, foot: f64) {
-    let b = y + h;
-    cr.new_path();
-    cr.move_to(x - foot, b);
-    cr.arc_negative(x - foot, b - foot, foot, PI / 2.0, 0.0);
-    cr.line_to(x, y + r);
-    cr.arc(x + r, y + r, r, PI, 1.5 * PI);
-    cr.line_to(x + w - r, y);
-    cr.arc(x + w - r, y + r, r, 1.5 * PI, 2.0 * PI);
-    cr.line_to(x + w, b - foot);
-    cr.arc_negative(x + w + foot, b - foot, foot, PI, PI / 2.0);
-    cr.close_path();
+pub fn tab_shape(cr: &Context, x: f64, y: f64, w: f64, h: f64, _r: f64, _foot: f64) {
+    cr.rectangle(x, y, w, h);
 }
 
 thread_local! {

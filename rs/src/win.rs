@@ -101,6 +101,7 @@ pub enum Hit {
     Bookmark(PathBuf),
     Device(PathBuf),
     Eject(PathBuf),
+    Mount(String),
     Net(PathBuf),
     Recent,
     Cloud(String),
@@ -234,6 +235,7 @@ pub struct S {
     pub places: Vec<(String, PathBuf, &'static str)>,
     pub bookmarks: Vec<(String, PathBuf)>,
     pub devices: Vec<Device>,
+    pub volumes: Vec<sys::UnmountedVol>,
     pub network: Vec<NetMount>,
     pub cloud: Vec<Cloud>,
     pub special: HashMap<PathBuf, &'static str>,
@@ -407,7 +409,7 @@ impl S {
             return (lab.clone(), draw::G_FOLDER, FOLDER_BOT);
         }
         if let Some(d) = self.devices.iter().find(|d| d.path == path) {
-            return (d.label.clone(), if d.removable { draw::G_USB } else { draw::G_DISK }, T2);
+            return (d.label.clone(), if d.phone { draw::G_PHONE } else if d.removable { draw::G_USB } else { draw::G_DISK }, T2);
         }
         if path == Path::new("/") {
             return ("System".into(), draw::G_DISK, T2);
@@ -498,6 +500,8 @@ pub struct Win {
     monitors: RefCell<[Option<gio::FileMonitor>; 2]>,
     dirty: RefCell<HashSet<PathBuf>>,
     clip_sig: RefCell<Option<glib::SignalHandlerId>>,
+    vol_mon: gio::VolumeMonitor,
+    vol_sigs: RefCell<Vec<glib::SignalHandlerId>>,
 }
 
 thread_local! {
@@ -930,6 +934,7 @@ impl Win {
                 places: vec![],
                 bookmarks: vec![],
                 devices: vec![],
+                volumes: vec![],
                 network: vec![],
                 cloud: vec![],
                 special: HashMap::new(),
@@ -973,6 +978,8 @@ impl Win {
             monitors: RefCell::new([None, None]),
             dirty: RefCell::new(HashSet::new()),
             clip_sig: RefCell::new(None),
+            vol_mon: gio::VolumeMonitor::get(),
+            vol_sigs: RefCell::new(vec![]),
         });
         *w.me.borrow_mut() = Rc::downgrade(&w);
         *cell.borrow_mut() = Rc::downgrade(&w);
@@ -1028,6 +1035,35 @@ impl Win {
         });
         *w.clip_sig.borrow_mut() = Some(sig);
         w.check_paste();
+        {
+            let refresh = || {
+                let ww = w.weak();
+                move || {
+                    let ww = ww.clone();
+                    glib::idle_add_local_once(move || {
+                        if let Some(w) = ww.upgrade() {
+                            if w.alive.get() {
+                                w.load_places();
+                            }
+                        }
+                    });
+                }
+            };
+            let r1 = refresh();
+            let r2 = refresh();
+            let r3 = refresh();
+            let r4 = refresh();
+            let r5 = refresh();
+            let r6 = refresh();
+            *w.vol_sigs.borrow_mut() = vec![
+                w.vol_mon.connect_volume_added(move |_, _| r1()),
+                w.vol_mon.connect_volume_removed(move |_, _| r2()),
+                w.vol_mon.connect_volume_changed(move |_, _| r3()),
+                w.vol_mon.connect_mount_added(move |_, _| r4()),
+                w.vol_mon.connect_mount_removed(move |_, _| r5()),
+                w.vol_mon.connect_mount_changed(move |_, _| r6()),
+            ];
+        }
         let ww = w.weak();
         media::listen(
             id,
@@ -1094,6 +1130,9 @@ impl Win {
         if let Some(sig) = self.clip_sig.borrow_mut().take() {
             gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).disconnect(sig);
         }
+        for sig in std::mem::take(&mut *self.vol_sigs.borrow_mut()) {
+            self.vol_mon.disconnect(sig);
+        }
         for m in std::mem::take(&mut *self.monitors.borrow_mut()).into_iter().flatten() {
             m.cancel();
         }
@@ -1111,6 +1150,7 @@ impl Win {
             s.menu = None;
             s.icons.clear();
             s.cloud.clear();
+            s.volumes.clear();
         }
         let id = self.id;
         WINDOWS.with(|w| w.borrow_mut().retain(|x| x.id != id));
@@ -1532,7 +1572,10 @@ impl Win {
         let known: HashSet<PathBuf> = p.iter().map(|(_, x, _)| x.clone()).collect();
         let mut seen = known.clone();
         let bookmarks: Vec<(String, PathBuf)> = sys::read_bookmarks().into_iter().filter(|(_, x)| seen.insert(x.clone())).collect();
-        let devices = model::read_devices();
+        let mut devices = model::read_devices();
+        let existing: Vec<PathBuf> = devices.iter().map(|d| d.path.clone()).collect();
+        let (extra_devs, volumes) = sys::removable_gvfs(&existing);
+        devices.extend(extra_devs);
         let network = sys::network_mounts();
         let cloud = sys::cloud_apps();
         let theme = gtk::IconTheme::default();
@@ -1552,6 +1595,7 @@ impl Win {
         s.special = special;
         s.bookmarks = bookmarks;
         s.devices = devices;
+        s.volumes = volumes;
         s.network = network;
         s.cloud = cloud;
         drop(s);
@@ -2244,6 +2288,40 @@ impl Win {
         });
     }
 
+    pub fn mount_vol(self: &Rc<Self>, id: &str) {
+        let Some(v) = self.st().volumes.iter().find(|v| v.id == id).cloned() else { return };
+        let name = v.name.clone();
+        self.say(&format!("Connecting to {name}…"), ACC);
+        let op = gtk::MountOperation::new(Some(&self.window));
+        let vol = v.vol.clone();
+        let w = self.weak();
+        v.vol.mount(gio::MountMountFlags::NONE, Some(&op), None::<&gio::Cancellable>, move |r| {
+            let Some(w) = w.upgrade() else { return };
+            if !w.alive.get() {
+                return;
+            }
+            match r {
+                Ok(()) => {
+                    w.load_places();
+                    let target = vol.get_mount().and_then(|m| m.root().path()).or_else(|| {
+                        let act = vol.activation_root()?;
+                        gio::VolumeMonitor::get()
+                            .mounts()
+                            .into_iter()
+                            .find(|m| m.root().equal(&act))
+                            .and_then(|m| m.root().path())
+                    });
+                    if let Some(p) = target.filter(|p| p.is_dir()) {
+                        w.navigate(&p, true, None);
+                    } else {
+                        w.say(&format!("{name} connected"), ACC);
+                    }
+                }
+                Err(e) => w.say(e.message(), RED),
+            }
+        });
+    }
+
     pub fn eject(self: &Rc<Self>, path: &Path) {
         let mount = match gio::File::for_path(path).find_enclosing_mount(None::<&gio::Cancellable>) {
             Ok(m) => m,
@@ -2666,7 +2744,7 @@ impl Win {
             n += 1;
         }
         let devices = self.st().devices.clone();
-        for d in devices.into_iter().filter(|d| d.path.starts_with("/run/media/") && d.path != cwd) {
+        for d in devices.into_iter().filter(|d| d.removable && d.path != cwd) {
             let p = paths.to_vec();
             let dp = d.path.clone();
             sub.append(&menu_item(&format!("{} (Copy)", d.label), Some("drive-removable-media"), None, true, self.cb(move |w| {
@@ -3058,13 +3136,17 @@ impl Win {
                     let v = p.clone();
                     m.append(&menu_item("Unpin from Sidebar", Some("list-remove"), None, true, self.cb(move |w| w.remove_bookmark(&v))));
                 }
-                if matches!(hit, Hit::Device(_)) && p.starts_with("/run/media/") {
+                if matches!(hit, Hit::Device(_)) && self.st().devices.iter().any(|d| d.path == *p && d.removable) {
                     let v = p.clone();
                     m.append(&menu_item("Eject", Some("media-eject"), None, true, self.cb(move |w| w.eject(&v))));
                 }
                 m.append(&gtk::SeparatorMenuItem::new());
                 let v = p.clone();
                 m.append(&menu_item("Properties…", Some("document-properties"), None, true, self.cb(move |w| w.props(vec![v.clone()]))));
+            }
+            Hit::Mount(id) => {
+                let id = id.clone();
+                m.append(&menu_item("Mount & Open", Some("drive-removable-media"), None, true, self.cb(move |w| w.mount_vol(&id))));
             }
             Hit::Cloud(name) => {
                 let c = self.st().cloud.iter().find(|c| c.name == *name).cloned();
