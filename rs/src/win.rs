@@ -18,7 +18,7 @@ use crate::fileops::{self as fo, Job, JobKind, State};
 use crate::media;
 use crate::model::{self, file_name, parent, plural, pretty, Device, Disk, Entry, Git, Kind};
 use crate::sys::{self, cfg_get, cfg_set, Cloud, NetMount};
-use crate::term::{Hooks, Term};
+use crate::term;
 use crate::theme::*;
 
 pub const TAB_H: f64 = 42.0;
@@ -95,7 +95,6 @@ pub enum Hit {
     Row(usize),
     Blank,
     Mode(Mode),
-    Link,
     Job(u64),
     Place(PathBuf),
     Bookmark(PathBuf),
@@ -264,7 +263,6 @@ pub struct S {
     pub menu: Option<gtk::Menu>,
     pub pv_w: i32,
     pub side_w: i32,
-    pub split_done: bool,
     pub pick_out: Option<PathBuf>,
     pub user: String,
     pub canvas_focus: bool,
@@ -495,8 +493,6 @@ pub struct Win {
     pub drag_paths: RefCell<Vec<PathBuf>>,
     pub loc: gtk::Entry,
     pub search: gtk::SearchEntry,
-    pub paned: gtk::Paned,
-    pub term: Rc<Term>,
     pub s: RefCell<S>,
     pub quiet: Cell<bool>,
     pub alive: Cell<bool>,
@@ -891,28 +887,9 @@ impl Win {
         hsplit.style_context().add_class("lunar-paned");
         hsplit.style_context().add_class("lunar-split");
 
-        let paned = gtk::Paned::new(gtk::Orientation::Vertical);
-        paned.style_context().add_class("lunar-paned");
-
         let id = NEXT_WIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let user = model::user_name(model::my_uid());
         let home = model::home();
-        let cell: Rc<RefCell<Weak<Win>>> = Rc::new(RefCell::new(Weak::new()));
-        let term = {
-            let (c1, c2, c3) = (cell.clone(), cell.clone(), cell.clone());
-            Term::new(Hooks {
-                cwd: Box::new(move || c1.borrow().upgrade().map(|w| w.st().t().cwd.clone()).unwrap_or_else(model::home)),
-                read_clip_files: Box::new(move |cb| {
-                    read_clip_files(Box::new(move |paths, _cut| cb(paths)));
-                    let _ = &c2;
-                }),
-                popup: Box::new(move |m, ev| {
-                    if let Some(w) = c3.borrow().upgrade() {
-                        w.popup(m, Some(ev));
-                    }
-                }),
-            })
-        };
 
         let w = Rc::new(Win {
             id,
@@ -931,8 +908,6 @@ impl Win {
             drag_paths: RefCell::new(vec![]),
             loc,
             search,
-            paned,
-            term,
             s: RefCell::new(S {
                 tabs: vec![Tab::blank(home.clone())],
                 tab: 0,
@@ -970,7 +945,6 @@ impl Win {
                 menu: None,
                 pv_w: -1,
                 side_w: -1,
-                split_done: false,
                 pick_out: pick.clone(),
                 user,
                 canvas_focus: false,
@@ -990,7 +964,6 @@ impl Win {
             places_queued: Cell::new(false),
         });
         *w.me.borrow_mut() = Rc::downgrade(&w);
-        *cell.borrow_mut() = Rc::downgrade(&w);
         WINDOWS.with(|ws| ws.borrow_mut().push(w.clone()));
         {
             let mut s = w.st();
@@ -1017,11 +990,9 @@ impl Win {
                 w.hsplit.pack2(&col, true, false);
             }
         }
-        w.paned.pack1(&w.hsplit, true, false);
-        w.paned.pack2(&w.term.panel, false, false);
         let body = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         body.pack_start(&w.side.da, false, false, 0);
-        body.pack_start(&w.paned, true, true, 0);
+        body.pack_start(&w.hsplit, true, true, 0);
         w.preview.da.set_no_show_all(true);
         body.pack_start(&w.preview.da, false, false, 0);
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -1097,22 +1068,8 @@ impl Win {
         );
 
         w.refresh_badges();
-        w.every(3000, |w| w.tick_slow());
         w.every(6000, |w| w.refresh_badges());
-        w.every(700, |w| w.poll_term());
         w.window.show_all();
-        if cfg_get(|c| c.terminal) {
-            w.term.ensure();
-        } else {
-            w.term.panel.hide();
-        }
-        {
-            let ww = w.weak();
-            glib::idle_add_local(move || match ww.upgrade() {
-                Some(w) if w.initial_split() => glib::ControlFlow::Continue,
-                _ => glib::ControlFlow::Break,
-            });
-        }
         w.cv().grab_focus();
         if let Some(path) = snap {
             let ww = w.weak();
@@ -1177,19 +1134,6 @@ impl Win {
         let id = self.id;
         WINDOWS.with(|w| w.borrow_mut().retain(|x| x.id != id));
         crate::trim_soon();
-    }
-
-    fn initial_split(&self) -> bool {
-        if !self.term.panel.is_visible() {
-            return false;
-        }
-        let h = self.paned.allocated_height();
-        if h <= 1 {
-            return true;
-        }
-        self.paned.set_position((h - 250).max(320));
-        self.st().split_done = true;
-        false
     }
 
     pub fn layout(&self, w: i32) {
@@ -1725,7 +1669,6 @@ impl Win {
         self.header.queue_draw();
         self.side.queue_draw();
         self.status.queue_draw();
-        self.term.panel.queue_draw();
         let ph = {
             let s = self.st();
             let name = if s.places.is_empty() { String::new() } else { s.tab_face(s.tab).0 };
@@ -2218,8 +2161,8 @@ impl Win {
     }
 
     pub fn launch(&self, app: &gio::AppInfo, paths: &[PathBuf]) {
-        let (_cats, term) = sys::app_meta(app);
-        if term && self.term.available() && self.term.shell_idle() {
+        let (_cats, is_term) = sys::app_meta(app);
+        if is_term {
             let cmd = app.commandline().map(|c| c.display().to_string()).unwrap_or_else(|| app.executable().display().to_string());
             let q = paths.iter().map(|p| sys::quote_path(p)).collect::<Vec<_>>().join(" ");
             let rx = regex::Regex::new(r"%[fFuU]").unwrap();
@@ -2228,10 +2171,11 @@ impl Win {
             if line == cmd {
                 line = format!("{line} {q}");
             }
-            self.term.send(&format!("\x15{}\n", line.trim()));
-            self.show_term(true);
-            self.term.grab_focus();
-            self.say(&format!("{} → terminal", app.display_name()), ACC);
+            let cwd = self.st().t().cwd.clone();
+            match term::open_cmd(&cwd, line.trim()) {
+                Ok(tname) => self.say(&format!("{} → {tname}", app.display_name()), ACC),
+                Err(e) => self.say(&e, RED),
+            }
             return;
         }
         let ctx = gdk::Display::default().and_then(|d| d.app_launch_context());
@@ -2980,64 +2924,14 @@ impl Win {
 
     pub fn term_cd(&self, path: Option<&Path>) {
         let path = path.map(Path::to_path_buf).unwrap_or_else(|| self.st().t().cwd.clone());
-        self.show_term(true);
-        if !self.term.available() {
-            self.say("terminal needs vte3 — sudo pacman -S vte3", AMBER);
-            return;
+        match term::open_dir(&path) {
+            Ok(tname) => self.say(&format!("{tname} → {}", pretty(&path)), ACC),
+            Err(e) => self.say(&e, RED),
         }
-        if self.term.pid.get() <= 0 {
-            *self.term.last_cwd.borrow_mut() = Some(path.clone());
-            self.say(&format!("terminal → {}", pretty(&path)), ACC);
-            return;
-        }
-        if !self.term.shell_idle() {
-            self.say("terminal is busy — finish the running command first", AMBER);
-            return;
-        }
-        *self.term.last_cwd.borrow_mut() = Some(path.clone());
-        self.term.send(&format!("\x15 cd -- {}\n", sys::quote_path(&path)));
-        self.say(&format!("terminal → {}", pretty(&path)), ACC);
-    }
-
-    pub fn toggle_focus(&self) {
-        if self.term.has_focus() {
-            self.cv().grab_focus();
-        } else {
-            self.show_term(true);
-            self.term.grab_focus();
-        }
-    }
-
-    pub fn show_term(&self, on: bool) {
-        if on == self.term.panel.is_visible() {
-            return;
-        }
-        if on {
-            self.term.ensure();
-        }
-        self.term.panel.set_visible(on);
-        if cfg_get(|c| c.terminal) != on {
-            cfg_set(|c| c.terminal = on);
-        }
-        if on && !self.st().split_done {
-            let w = self.weak();
-            glib::idle_add_local(move || match w.upgrade() {
-                Some(w) if w.initial_split() => glib::ControlFlow::Continue,
-                _ => glib::ControlFlow::Break,
-            });
-        }
-        self.header.queue_draw();
-        self.status.queue_draw();
     }
 
     pub fn toggle_term(&self) {
-        if self.term.panel.is_visible() {
-            self.show_term(false);
-            self.cv().grab_focus();
-        } else {
-            self.show_term(true);
-            self.term.grab_focus();
-        }
+        self.term_cd(None);
     }
 
     pub fn toggle_details(&self) {
@@ -3077,12 +2971,6 @@ impl Win {
         self.cv().queue_draw();
     }
 
-    pub fn toggle_link(&self) {
-        cfg_set(|c| c.link = !c.link);
-        self.say(if cfg_get(|c| c.link) { "following the terminal's cd" } else { "not following the terminal" }, ACC);
-        self.redraw();
-    }
-
     pub fn glass(&self, delta: Option<f64>) {
         let v = match delta {
             None => 0.24,
@@ -3112,28 +3000,6 @@ impl Win {
         if let Some(win) = widget.window() {
             let c = gdk::Cursor::from_name(&win.display(), if clickable { "pointer" } else { "default" });
             win.set_cursor(c.as_ref());
-        }
-    }
-
-    fn tick_slow(&self) {
-        if self.term.panel.is_visible() {
-            self.term.panel.queue_draw();
-        }
-    }
-
-    fn poll_term(self: &Rc<Self>) {
-        if !self.term.available() || self.term.pid.get() <= 0 {
-            return;
-        }
-        let Some(cwd) = self.term.cwd() else { return };
-        if self.term.last_cwd.borrow().as_ref() == Some(&cwd) {
-            return;
-        }
-        *self.term.last_cwd.borrow_mut() = Some(cwd.clone());
-        self.term.panel.queue_draw();
-        let here = self.st().t().cwd.clone();
-        if cfg_get(|c| c.link) && cwd != here && cwd.is_dir() {
-            self.navigate(&cwd, true, None);
         }
     }
 
@@ -3430,7 +3296,7 @@ impl Win {
         }
         m.append(&gtk::SeparatorMenuItem::new());
         m.append(&menu_item("Details Pane", cfg_get(|c| c.details).then_some(TICK), Some("Alt+P"), true, self.cb(|w| w.toggle_details())));
-        m.append(&menu_item("Terminal", self.term.panel.is_visible().then_some(TICK), Some("F12"), true, self.cb(|w| w.toggle_term())));
+        m.append(&menu_item("Open Terminal", Some("utilities-terminal"), Some("F12"), true, self.cb(|w| w.toggle_term())));
         m.append(&menu_item("Split View", self.split_on.get().then_some(TICK), Some("Ctrl+\\"), true, self.cb(|w| w.toggle_split())));
         m.append(&menu_item("Hidden Files", cfg_get(|c| c.hidden).then_some(TICK), Some("Ctrl+H"), true, self.cb(|w| w.toggle_hidden())));
         m

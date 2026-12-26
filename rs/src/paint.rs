@@ -333,10 +333,9 @@ impl Win {
         x += btn(hits, x, "sort", G_SORT, Some("Sort"), true, true, false, T1);
         x += btn(hits, x, "view", mode.glyph(), Some("View"), true, true, false, T1);
         btn(hits, x, "more", G_MORE, None, false, true, false, T1);
-        let tv = self.term.panel.is_visible();
         let mut rx = w - 12.0;
         for (key, glyph, label, active) in
-            [("details", G_DOCK, "Details", cfg_get(|c| c.details)), ("term", G_TERM, "Terminal", tv), ("split", G_SPLIT, "Split", self.split_on.get())]
+            [("details", G_DOCK, "Details", cfg_get(|c| c.details)), ("term", G_TERM, "Terminal", false), ("split", G_SPLIT, "Split", self.split_on.get())]
         {
             let label = if compact { None } else { Some(label) };
             rx -= width(label, false);
@@ -871,17 +870,6 @@ impl Win {
             rx -= 20.0;
             pt.glyph(rx + 8.0, 0.0, G_BRANCH, IC_PEACH, 14.0).vbox(h).go();
             rx -= 16.0;
-        }
-        if self.term.panel.is_visible() {
-            let lk = cfg_get(|c| c.link);
-            let lab = if lk { "following terminal" } else { "not following terminal" };
-            let tw = pt.w(lab, 12.0);
-            let on = *hover == Some(Hit::Link);
-            rx -= tw;
-            pt.text(rx, 0.0, lab).col(if lk { ACC } else { T3 }).px(12.0).vbox(h).a(if on { 0.75 } else { 1.0 }).go();
-            pt.glyph(rx - 11.0, 0.0, G_SWAP, if lk { ACC } else { T3 }, 14.0).vbox(h).go();
-            hits.push((Hit::Link, (rx - 22.0, 2.0, tw + 24.0, h - 4.0)));
-            rx -= 36.0;
         }
         let mx = x + 34.0;
         let jobs = fo::jobs_for(self.id);

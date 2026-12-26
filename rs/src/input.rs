@@ -517,7 +517,6 @@ impl Win {
         let Some(h) = self.status.hit(x, y) else { return glib::Propagation::Proceed };
         match h {
             Hit::Mode(m) => self.set_mode(m, false),
-            Hit::Link => self.toggle_link(),
             Hit::Job(id) => {
                 if let Some(j) = crate::fileops::jobs_for(self.id).into_iter().find(|j| j.id == id) {
                     j.cancel.cancel();
@@ -837,24 +836,9 @@ impl Win {
         if self.loc.has_focus() || self.search.has_focus() {
             return false;
         }
-        if ctrl && (name == "grave" || name == "dead_grave") {
-            self.toggle_focus();
-            return true;
-        }
-        if name == "F12" {
+        if (ctrl && (name == "grave" || name == "dead_grave")) || name == "F12" {
             self.toggle_term();
             return true;
-        }
-        if self.term.has_focus() {
-            if ctrl && shift && low == "c" {
-                self.term.copy();
-                return true;
-            }
-            if (ctrl && shift && low == "v") || (shift && name == "Insert") {
-                self.term.paste();
-                return true;
-            }
-            return false;
         }
         let (n, cols, page, cursor) = {
             let s = self.st();
@@ -875,7 +859,6 @@ impl Win {
             let targets = || self.st().targets().iter().map(|e| e.path.clone()).collect::<Vec<_>>();
             match (ctrl && shift, ctrl, low.as_str()) {
                 (true, _, "n") => self.new_folder(),
-                (true, _, "l") => self.toggle_link(),
                 (true, _, "t") => self.reopen_tab(),
                 (true, _, _) => return false,
                 (_, true, "q") => {
@@ -979,7 +962,6 @@ impl Win {
             "Menu" => self.item_menu(None),
             "F10" if shift => self.item_menu(None),
             "Tab" | "ISO_Left_Tab" if self.split_on.get() => self.focus_pane(1 - self.act.get()),
-            "Tab" | "ISO_Left_Tab" => self.toggle_focus(),
             _ => {
                 let Some(ch) = kv.to_unicode().filter(|c| !c.is_control()) else { return false };
                 {
