@@ -1,8 +1,12 @@
 use std::env;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use gtk::glib;
+
+use crate::model;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SysTerm {
@@ -84,76 +88,158 @@ pub fn detect() -> Option<SysTerm> {
     None
 }
 
-pub fn build_args(bin: &str, dir: &Path, cmd: Option<&str>) -> Vec<String> {
+/// Expand a `.desktop` `Exec=` line into a direct `argv` without invoking `/bin/sh`.
+pub fn expand_desktop_exec(cmd: &str, paths: &[PathBuf]) -> Vec<String> {
+    let raw_tokens: Vec<String> = match glib::shell_parse_argv(cmd) {
+        Ok(v) => v.into_iter().map(|s| s.to_string_lossy().into_owned()).collect(),
+        Err(_) => cmd.split_whitespace().map(str::to_string).collect(),
+    };
+    let mut out = Vec::new();
+    let mut used_paths = false;
+    for tok in raw_tokens {
+        match tok.as_str() {
+            "%f" => {
+                used_paths = true;
+                if let Some(p) = paths.first() {
+                    out.push(p.to_string_lossy().into_owned());
+                }
+            }
+            "%F" => {
+                used_paths = true;
+                out.extend(paths.iter().map(|p| p.to_string_lossy().into_owned()));
+            }
+            "%u" => {
+                used_paths = true;
+                if let Some(p) = paths.first() {
+                    out.push(model::uri(p));
+                }
+            }
+            "%U" => {
+                used_paths = true;
+                out.extend(paths.iter().map(|p| model::uri(p)));
+            }
+            "%i" | "%c" | "%k" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m" => {}
+            s if s.contains('%') => {
+                let mut buf = String::new();
+                let mut it = s.chars().peekable();
+                while let Some(c) = it.next() {
+                    if c == '%' {
+                        if let Some(&n) = it.peek() {
+                            it.next();
+                            match n {
+                                'f' => {
+                                    used_paths = true;
+                                    if let Some(p) = paths.first() {
+                                        buf.push_str(&p.to_string_lossy());
+                                    }
+                                }
+                                'u' => {
+                                    used_paths = true;
+                                    if let Some(p) = paths.first() {
+                                        buf.push_str(&model::uri(p));
+                                    }
+                                }
+                                '%' => buf.push('%'),
+                                _ => {}
+                            }
+                            continue;
+                        }
+                    }
+                    buf.push(c);
+                }
+                if !buf.is_empty() {
+                    out.push(buf);
+                }
+            }
+            _ => out.push(tok),
+        }
+    }
+    if !used_paths {
+        out.extend(paths.iter().map(|p| p.to_string_lossy().into_owned()));
+    }
+    out
+}
+
+pub fn build_args(bin: &str, dir: &Path, argv: Option<&[String]>) -> Vec<String> {
     let d = dir.to_string_lossy().into_owned();
     let base = basename(bin);
     let mut args = Vec::new();
     match base.as_str() {
         "foot" | "footclient" => {
             args.extend(["-D".into(), d]);
-            if let Some(c) = cmd {
-                args.extend(["/bin/sh".into(), "-c".into(), c.into()]);
+            if let Some(a) = argv.filter(|a| !a.is_empty()) {
+                args.push("--".into());
+                args.extend(a.iter().cloned());
             }
         }
         "kitty" => {
             args.extend(["--directory".into(), d]);
-            if let Some(c) = cmd {
-                args.extend(["/bin/sh".into(), "-c".into(), c.into()]);
+            if let Some(a) = argv.filter(|a| !a.is_empty()) {
+                args.push("--".into());
+                args.extend(a.iter().cloned());
             }
         }
         "alacritty" => {
             args.extend(["--working-directory".into(), d]);
-            if let Some(c) = cmd {
-                args.extend(["-e".into(), "/bin/sh".into(), "-c".into(), c.into()]);
+            if let Some(a) = argv.filter(|a| !a.is_empty()) {
+                args.push("-e".into());
+                args.extend(a.iter().cloned());
             }
         }
         "ghostty" => {
             args.push(format!("--working-directory={d}"));
-            if let Some(c) = cmd {
-                args.extend(["-e".into(), "/bin/sh".into(), "-c".into(), c.into()]);
+            if let Some(a) = argv.filter(|a| !a.is_empty()) {
+                args.push("-e".into());
+                args.extend(a.iter().cloned());
             }
         }
         "wezterm" => {
             args.extend(["start".into(), "--cwd".into(), d]);
-            if let Some(c) = cmd {
-                args.extend(["--".into(), "/bin/sh".into(), "-c".into(), c.into()]);
+            if let Some(a) = argv.filter(|a| !a.is_empty()) {
+                args.push("--".into());
+                args.extend(a.iter().cloned());
             }
         }
         "konsole" => {
             args.extend(["--workdir".into(), d]);
-            if let Some(c) = cmd {
-                args.extend(["-e".into(), "/bin/sh".into(), "-c".into(), c.into()]);
+            if let Some(a) = argv.filter(|a| !a.is_empty()) {
+                args.push("-e".into());
+                args.extend(a.iter().cloned());
             }
         }
         "xfce4-terminal" | "tilix" | "terminator" => {
             args.push(format!("--working-directory={d}"));
-            if let Some(c) = cmd {
-                args.extend(["-e".into(), "/bin/sh".into(), "-c".into(), c.into()]);
+            if let Some(a) = argv.filter(|a| !a.is_empty()) {
+                args.push("-e".into());
+                args.extend(a.iter().cloned());
             }
         }
         "gnome-terminal" => {
             args.push(format!("--working-directory={d}"));
-            if let Some(c) = cmd {
-                args.extend(["--".into(), "/bin/sh".into(), "-c".into(), c.into()]);
+            if let Some(a) = argv.filter(|a| !a.is_empty()) {
+                args.push("--".into());
+                args.extend(a.iter().cloned());
             }
         }
         "xdg-terminal-exec" => {
-            if let Some(c) = cmd {
-                args.extend(["--".into(), "/bin/sh".into(), "-c".into(), c.into()]);
+            if let Some(a) = argv.filter(|a| !a.is_empty()) {
+                args.push("--".into());
+                args.extend(a.iter().cloned());
             }
         }
         _ => {
-            if let Some(c) = cmd {
-                args.extend(["-e".into(), "/bin/sh".into(), "-c".into(), c.into()]);
+            if let Some(a) = argv.filter(|a| !a.is_empty()) {
+                args.push("-e".into());
+                args.extend(a.iter().cloned());
             }
         }
     }
     args
 }
 
-fn launch(dir: &Path, cmd: Option<&str>) -> Result<String, String> {
+fn launch(dir: &Path, argv: Option<&[String]>) -> Result<String, String> {
     let t = detect().ok_or_else(|| "no terminal emulator found (set $TERMINAL or install foot/kitty/alacritty)".to_string())?;
-    let args = build_args(&t.bin, dir, cmd);
+    let args = build_args(&t.bin, dir, argv);
     Command::new(&t.bin)
         .args(&args)
         .current_dir(dir)
@@ -170,8 +256,11 @@ pub fn open_dir(dir: &Path) -> Result<String, String> {
     launch(dir, None)
 }
 
-pub fn open_cmd(dir: &Path, cmd: &str) -> Result<String, String> {
-    launch(dir, Some(cmd))
+pub fn open_argv(dir: &Path, argv: &[String]) -> Result<String, String> {
+    if argv.is_empty() {
+        return Err("nothing to run".into());
+    }
+    launch(dir, Some(argv))
 }
 
 #[cfg(test)]
@@ -181,16 +270,28 @@ mod tests {
     #[test]
     fn args_for_popular_terminals() {
         let p = Path::new("/tmp/work");
+        let cmd = vec!["vim".into(), "$(id).txt".into()];
         assert_eq!(build_args("footclient", p, None), vec!["-D", "/tmp/work"]);
-        assert_eq!(build_args("foot", p, Some("vim a")), vec!["-D", "/tmp/work", "/bin/sh", "-c", "vim a"]);
+        assert_eq!(build_args("foot", p, Some(&cmd)), vec!["-D", "/tmp/work", "--", "vim", "$(id).txt"]);
         assert_eq!(build_args("kitty", p, None), vec!["--directory", "/tmp/work"]);
-        assert_eq!(build_args("kitty", p, Some("htop")), vec!["--directory", "/tmp/work", "/bin/sh", "-c", "htop"]);
+        assert_eq!(build_args("kitty", p, Some(&cmd)), vec!["--directory", "/tmp/work", "--", "vim", "$(id).txt"]);
         assert_eq!(build_args("alacritty", p, None), vec!["--working-directory", "/tmp/work"]);
         assert_eq!(
-            build_args("alacritty", p, Some("vim")),
-            vec!["--working-directory", "/tmp/work", "-e", "/bin/sh", "-c", "vim"]
+            build_args("alacritty", p, Some(&cmd)),
+            vec!["--working-directory", "/tmp/work", "-e", "vim", "$(id).txt"]
         );
         assert_eq!(build_args("ghostty", p, None), vec!["--working-directory=/tmp/work"]);
         assert_eq!(build_args("wezterm", p, None), vec!["start", "--cwd", "/tmp/work"]);
+    }
+
+    #[test]
+    fn desktop_exec_avoids_shell_injection() {
+        let evil = vec![PathBuf::from("/tmp/a $(touch /tmp/pwn) `id` 'q'.txt")];
+        let argv = expand_desktop_exec("vim \"%f\"", &evil);
+        assert_eq!(argv, vec!["vim", "/tmp/a $(touch /tmp/pwn) `id` 'q'.txt"]);
+        let argv2 = expand_desktop_exec("nvim -p %F", &evil);
+        assert_eq!(argv2, vec!["nvim", "-p", "/tmp/a $(touch /tmp/pwn) `id` 'q'.txt"]);
+        let argv3 = expand_desktop_exec("vim", &evil);
+        assert_eq!(argv3, vec!["vim", "/tmp/a $(touch /tmp/pwn) `id` 'q'.txt"]);
     }
 }

@@ -1572,7 +1572,7 @@ impl Win {
             let find = |l: &str| s.places.iter().find(|(lab, _, _)| lab == l).map(|(_, p, _)| p.clone());
             (find("Downloads"), find("Trash"))
         };
-        let w = SendWeak(self.weak());
+        let win_id = self.id;
         std::thread::spawn(move || {
             let day = std::time::SystemTime::now() - Duration::from_secs(86400);
             let mut b = Badges { windows: sys::window_classes(), ..Default::default() };
@@ -1588,8 +1588,7 @@ impl Win {
             }
             b.recent = model::recent_files(400).1;
             glib::idle_add_once(move || {
-                let w = w;
-                if let Some(w) = w.0.upgrade() {
+                if let Some(w) = win_by_id(win_id) {
                     let changed = {
                         let mut s = w.st();
                         let c = s.badges != b;
@@ -1682,12 +1681,11 @@ impl Win {
             let s = self.st();
             (s.tab, s.t().cwd.clone())
         };
-        let w = SendWeak(self.weak());
+        let win_id = self.id;
         std::thread::spawn(move || {
             let g = model::git_scan(&path);
             glib::idle_add_once(move || {
-                let w = w;
-                if let Some(w) = w.0.upgrade() {
+                if let Some(w) = win_by_id(win_id) {
                     {
                         let mut s = w.st();
                         match s.tabs.get_mut(tab) {
@@ -1853,13 +1851,12 @@ impl Win {
             (gen, root, gen, cfg_get(|c| c.hidden))
         };
         self.redraw();
-        let w = SendWeak(self.weak());
+        let win_id = self.id;
         let q = q.to_string();
         std::thread::spawn(move || {
             let res = model::find_files(&root, &q, hidden, 600);
             glib::idle_add_once(move || {
-                let w = w;
-                if let Some(w) = w.0.upgrade() {
+                if let Some(w) = win_by_id(win_id) {
                     w.show_virtual(gen, id, res);
                 }
             });
@@ -1883,12 +1880,11 @@ impl Win {
         self.search.set_text("");
         self.quiet.set(false);
         self.redraw();
-        let w = SendWeak(self.weak());
+        let win_id = self.id;
         std::thread::spawn(move || {
             let (res, _) = model::recent_files(200);
             glib::idle_add_once(move || {
-                let w = w;
-                if let Some(w) = w.0.upgrade() {
+                if let Some(w) = win_by_id(win_id) {
                     w.show_virtual(gen, gen, res);
                 }
             });
@@ -2006,12 +2002,11 @@ impl Win {
     fn load_preview(&self, e: Rc<Entry>, gen: u64, attempt: u32) {
         let req = PvReq { path: e.path.clone(), name: e.name.clone(), is_dir: e.is_dir, is_link: e.is_link, kind: e.kind, ext: e.ext.clone(), size: e.size, mtime: e.mtime, hidden: cfg_get(|c| c.hidden) };
         drop(e);
-        let w = SendWeak(self.weak());
+        let win_id = self.id;
         std::thread::spawn(move || {
             let d = load_preview(&req);
             glib::idle_add_once(move || {
-                let w = w;
-                if let Some(w) = w.0.upgrade() {
+                if let Some(w) = win_by_id(win_id) {
                     w.set_preview(gen, d, attempt);
                 }
             });
@@ -2164,15 +2159,9 @@ impl Win {
         let (_cats, is_term) = sys::app_meta(app);
         if is_term {
             let cmd = app.commandline().map(|c| c.display().to_string()).unwrap_or_else(|| app.executable().display().to_string());
-            let q = paths.iter().map(|p| sys::quote_path(p)).collect::<Vec<_>>().join(" ");
-            let rx = regex::Regex::new(r"%[fFuU]").unwrap();
-            let mut line = rx.replace_all(&cmd, regex::NoExpand(&q)).into_owned();
-            line = regex::Regex::new(r"%[a-zA-Z]").unwrap().replace_all(&line, "").into_owned();
-            if line == cmd {
-                line = format!("{line} {q}");
-            }
+            let argv = term::expand_desktop_exec(&cmd, paths);
             let cwd = self.st().t().cwd.clone();
-            match term::open_cmd(&cwd, line.trim()) {
+            match term::open_argv(&cwd, &argv) {
                 Ok(tname) => self.say(&format!("{} → {tname}", app.display_name()), ACC),
                 Err(e) => self.say(&e, RED),
             }
@@ -3469,9 +3458,6 @@ pub fn read_clip_files(cb: Box<dyn FnOnce(Option<Vec<PathBuf>>, bool)>) {
         });
     });
 }
-
-pub struct SendWeak(pub Weak<Win>);
-unsafe impl Send for SendWeak {}
 
 fn normalize(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();

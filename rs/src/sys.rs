@@ -16,16 +16,14 @@ use crate::model::{self, file_name, parent};
 pub struct Cfg {
     pub glass: f64,
     pub hidden: bool,
-    pub link: bool,
     pub details: bool,
-    pub terminal: bool,
     pub views: Vec<(String, String)>,
     pub collapsed: Vec<String>,
 }
 
 impl Default for Cfg {
     fn default() -> Self {
-        Cfg { glass: 0.24, hidden: false, link: true, details: true, terminal: false, views: vec![], collapsed: vec![] }
+        Cfg { glass: 0.24, hidden: false, details: true, views: vec![], collapsed: vec![] }
     }
 }
 
@@ -44,7 +42,7 @@ fn load_cfg() -> Cfg {
     if let Some(v) = d.get("glass").and_then(|v| v.as_f64()) {
         c.glass = v;
     }
-    for (k, slot) in [("hidden", &mut c.hidden), ("link", &mut c.link), ("details", &mut c.details), ("terminal", &mut c.terminal)] {
+    for (k, slot) in [("hidden", &mut c.hidden), ("details", &mut c.details)] {
         if let Some(v) = d.get(k).and_then(|v| v.as_bool()) {
             *slot = v;
         }
@@ -76,9 +74,7 @@ pub fn cfg_set(f: impl FnOnce(&mut Cfg)) {
     let mut d = serde_json::Map::new();
     d.insert("glass".into(), c.glass.into());
     d.insert("hidden".into(), c.hidden.into());
-    d.insert("link".into(), c.link.into());
     d.insert("details".into(), c.details.into());
-    d.insert("terminal".into(), c.terminal.into());
     d.insert("views".into(), views.into());
     d.insert("collapsed".into(), c.collapsed.clone().into());
     if std::env::var_os("LUNAR_SNAPSHOT").is_some_and(|v| !v.is_empty()) {

@@ -56,7 +56,6 @@ pub const G_INFO: &str = "\u{F02FD}";
 pub const G_BRANCH: &str = "\u{F062C}";
 pub const G_LINK: &str = "\u{F0339}";
 pub const G_FILTER: &str = "\u{F0233}";
-pub const G_SWAP: &str = "\u{F04E1}";
 pub const G_CODE: &str = "\u{F0174}";
 pub const G_TEXT: &str = "\u{F09ED}";
 pub const G_TABLE: &str = "\u{F04EB}";

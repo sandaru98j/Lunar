@@ -203,12 +203,6 @@ pub const UI: &str = "JetBrains Mono";
 pub const MONO: &str = "JetBrains Mono";
 pub const NERD: &str = "JetBrains Mono, Symbols Nerd Font Mono";
 
-pub const TERM_PALETTE: [Col; 16] = [
-    slot(40), RED_, GREEN_, YELLOW_, BLUE, PINK, SKY, slot(41),
-    slot(42), RED_, GREEN_, YELLOW_, BLUE, PINK, slot(43), slot(44),
-];
-pub const TERM_FG: Col = slot(20);
-
 pub const IC_BLUE: Col = slot(23);
 pub const IC_GREEN: Col = slot(24);
 pub const IC_PEACH: Col = slot(25);
